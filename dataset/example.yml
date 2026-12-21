@@ -1,0 +1,12 @@
+num_classes: 15
+remap_mscoco_category: false
+train_dataloader:
+  dataset:
+    img_folder: ./data/images/train
+    ann_file: ./data/annotations/data_train.json
+    npy_folder: ./data/depth/train
+val_dataloader:
+  dataset:
+    img_folder: ./data/images/val
+    ann_file: ./data/annotations/data_val.json
+    npy_folder: ./data/depth/val

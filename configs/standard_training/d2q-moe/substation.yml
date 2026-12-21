@@ -1,4 +1,0 @@
-__include__:
-- ../../base/d2q_moe_standard.yml
-- ../../../dataset/substation/rgbd.yml
-output_dir: ./outputs/config_runs/d2q-moe/substation/d2q_moe_no_afss
