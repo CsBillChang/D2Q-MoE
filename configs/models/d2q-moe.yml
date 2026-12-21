@@ -65,7 +65,7 @@ no_aug_epoch: 12
 PostProcessor:
   num_top_queries: 300
 DEIM_MG:
-  yaml_path: configs/models/d2q-moe.yml
+  yaml_path: configs/models/d2q-moe_architecture.yaml
 train_dataloader:
   type: DataLoader
   dataset:
@@ -189,42 +189,4 @@ DEIMCriterion:
       cost_giou: 2
     alpha: 0.25
     gamma: 2.0
-AFSS:
-  enabled: false
 output_dir: ./outputs/d2q-moe
-
-backbone:
-  - [-1, nn.Identity, []]
-  - [0, GetRGBModalityTensor, []]
-  - [0, GetNPYModalityTensor, []]
-  - [1, StemBlock, [24, 32, True]]
-  - [-1, HG_Stage, [32, 96, 1, 4, False, False, 3, True, 'se']]
-  - [-1, HG_Stage, [64, 384, 1, 4, True, False, 3, True, 'se']]
-  - [-1, HG_Stage, [128, 768, 3, 4, True, True, 5, True, 'se']]
-  - [2, StemBlock, [24, 32, True]]
-  - [-1, HG_Stage, [32, 48, 1, 1, False, False, 3, True, 'se']]
-  - [-1, HG_Stage, [64, 192, 1, 1, True, False, 3, True, 'se']]
-  - [-1, HG_Stage, [128, 384, 1, 1, True, True, 5, True, 'se']]
-  - [[6, 10, 2], GTDMoE, [768, 96, 3, 2, 32, 0.5]]
-  - [-1, HG_Stage, [256, 1536, 1, 4, True, True, 5, True, 'se']]
-encoder:
-  - [5, ConvNormLayer_fuse, [256, 1, 1]]
-  - [11, ConvNormLayer_fuse, [256, 1, 1]]
-  - [12, ConvNormLayer_fuse, [256, 1, 1]]
-  - [-1, TransformerEncoderBlock, [8, 1024, 0.1, "relu", 10000, False]]
-  - [-1, ConvNormLayer_fuse, [256, 1, 1]]
-  - [-1, nn.Upsample, [None, 2, "nearest"]]
-  - [[-1, 14], Concat, []]
-  - [-1, RepNCSPELAN4, [256, 512, 128, 2, False, 'silu']]
-  - [-1, ConvNormLayer_fuse, [256, 1, 1]]
-  - [-1, nn.Upsample, [None, 2, "nearest"]]
-  - [[-1, 13], Concat, []]
-  - [-1, RepNCSPELAN4, [256, 512, 128, 2, False, 'silu']]
-  - [-1, SCDown, [256, 3, 2, 'silu']]
-  - [[-1, 21], Concat, []]
-  - [-1, RepNCSPELAN4, [256, 512, 128, 2, False, 'silu']]
-  - [-1, SCDown, [256, 3, 2, 'silu']]
-  - [[-1, 17], Concat, []]
-  - [-1, RepNCSPELAN4, [256, 512, 128, 2, False, 'silu']]
-decoder:
-  - [[24, 27, 30], "SRQMDFINETransformer", {"feat_strides": [8, 16, 32], "hidden_dim": 256, "num_levels": 3, "num_layers": 4, "num_points": [3, 6, 3], "dim_feedforward": 1024, "gqrc_scale": 0.2, "gqrc_hidden_dim": 64, "gqrc_detach_boxes": true, "class_prior_hidden_dim": 128, "class_prior_scale": 0.1}]
