@@ -14,7 +14,8 @@ import gc
 import numpy as np
 from typing import Iterable 
 from tqdm import tqdm
-from tidecv import TIDE, datasets     
+from tidecv import TIDE, datasets
+from tidecv.data import Data     
      
 import torch
 import torch.amp 
@@ -424,11 +425,20 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module, postprocessor, 
             try:   
                 logger.info(RED + "------------------------ TIDE Metrice Start ------------------------" + RESET)
                 tide = TIDE()
-                tide.evaluate_range(datasets.COCO(data_loader.dataset.ann_file), datasets.COCOResult(output_dir / 'pred_bbox.json'))   
+                coco_gt = coco_evaluator.coco_gt['bbox'].dataset
+                tide_gt = Data(os.path.splitext(os.path.basename(data_loader.dataset.ann_file))[0], max_dets=100)
+                for image in coco_gt['images']:
+                    tide_gt.add_image(image['id'], image['file_name'])
+                for category in coco_gt.get('categories', []):
+                    tide_gt.add_class(category['id'], category['name'])
+                for ann in coco_gt['annotations']:
+                    add_annotation = tide_gt.add_ignore_region if ann.get('iscrowd', 0) else tide_gt.add_ground_truth
+                    add_annotation(ann['image_id'], ann['category_id'], ann['bbox'])
+                tide.evaluate_range(tide_gt, datasets.COCOResult(output_dir / 'pred_bbox.json'), mode=TIDE.BOX)   
                 tide.summarize()  
                 tide.plot(out_dir=output_dir / 'tide_result')  
             except Exception as e:
-                logger.error(RED, 'TIDE failure... skip message:', e, RESET)    
+                logger.error("%sTIDE analysis failed: %s%s", RED, e, RESET)    
                 logger.warning('------------------------ TIDE指标生成报错可以不用管 ------------------------') 
     
     stats = {}
