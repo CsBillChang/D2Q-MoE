@@ -1,78 +1,64 @@
-# D²Q-MoE
+# D2Q-MoE: A Detector with Depth-Aware Mixture-of-Experts Fusion and Semantic-Relational Query Modulation for Substation Inspection Images
 
-This repository contains the submission-time public code snapshot for **D²Q-MoE**, a pseudo-depth-assisted object detection model built on DEIM/D-FINE.
+![Overall network architecture](assets/architecture.png)
 
-D²Q-MoE introduces three components in the detection pipeline:
-
-- **GTDMoE**: a depth feature adaptation module.
-- **RADF**: a cross-modal feature fusion module.
-- **SRQM**: a query classification modulation head.
-
-## Project Layout
-
-```text
-D2Q-MoE/
-├── train.py
-├── configs/
-│   ├── base/
-│   ├── dataset/
-│   │   └── rgbd_detection.yml
-│   ├── dfine/
-│   └── d2q_moe/
-│       └── d2q_m_public.yml
-├── d2q_moe/
-│   ├── modules.py
-│   └── model.py
-└── engine/
-    ├── backbone/
-    ├── core/
-    ├── data/
-    ├── deim/
-    ├── misc/
-    ├── optim/
-    └── solver/
-```
+[View the original architecture figure (PDF)](assets/architecture.pdf)
 
 ## Environment
 
+The dependency snapshot in `requirements.txt` is taken from the experimental WSL `dfine` environment (Python 3.10.19, PyTorch 2.8.0+cu128, torchvision 0.23.0+cu128). Use a compatible NVIDIA CUDA environment. The snapshot includes other packages installed in that environment. Some packages were installed from local wheels, including `causal-conv1d`, `mamba-ssm` and `selective_scan`. The experimental custom `pycocoeval==1.1.0` package (including `pycocoeval.yoloeval`) must be installed separately from its source or matching wheel; it is not available on the queried package index. Install these packages from compatible distributions before using the snapshot.
+
 ```bash
-conda create -n d2q_moe python=3.10 -y
-conda activate d2q_moe
+conda create -n d2q-moe python=3.10.19 -y
+conda activate d2q-moe
+pip install torch==2.8.0+cu128 torchvision==0.23.0+cu128 --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 ```
 
-Install a PyTorch build compatible with your CUDA environment. Pretrained backbone loading is disabled in the example configuration.
+The network takes RGB and aligned pseudo-depth inputs.
 
-## Dataset
+## Dataset configuration
 
-The public configuration expects COCO-style detection annotations, RGB images, and spatially aligned single-channel pseudo-depth maps saved as `.npy` files. Each depth file should have the same relative stem as its RGB image, for example `sample.jpg` and `sample.npy`.
-
-Edit the paths and number of classes in:
+The full-model configurations support the Substation and Gomes datasets. Prepare COCO-format detection annotations and image folders, for example:
 
 ```text
-configs/dataset/rgbd_detection.yml
+data/substation/
+  images/{train,val}/
+  depth/{train,val}/
+  annotations/data_train.json
+  annotations/data_val.json
 ```
 
-For custom annotations, use consecutive category IDs from `0` to `num_classes - 1` with `remap_mscoco_category: false`.
+Use the equivalent directory layout under `data/gomes/` for Gomes. Edit `dataset/substation/rgbd.yml` or `dataset/gomes/rgbd.yml` to set `train_dataloader.dataset.img_folder`, `val_dataloader.dataset.img_folder`, and their corresponding `ann_file` fields. Each config defaults to 15 classes. For a custom dataset set `num_classes` and use consecutive COCO category IDs starting at 0 (`remap_mscoco_category: false`).
+For each RGB image such as `sample.jpg`, supply a spatially aligned single-channel pseudo-depth array (H×W) such as `sample.npy` or `sample.npz` with the same filename stem in the corresponding depth directory. An NPZ must contain one array or the key `arr_0`. The paper uses Depth Anything 3 pseudo-depth. Set `npy_folder` for both splits.
 
-The private substation dataset, annotations, and pseudo-depth files used in the manuscript are not included.
 
 ## Training
 
-Run the simplified public model from the repository root:
+Run commands from the repository root. Both configurations train the final D2Q-MoE model with AFSS disabled (140 epochs).
 
 ```bash
-python train.py -c configs/d2q_moe/d2q_m_public.yml --device cuda:0 --use-amp
+python train.py -c configs/standard_training/d2q-moe/substation.yml --seed 0 --device cuda:0
+python train.py -c configs/standard_training/d2q-moe/gomes.yml --seed 0 --device cuda:0
 ```
 
-For CPU execution, use `--device cpu` and omit `--use-amp`.
-
-The separate RGB baseline remains available through `configs/dfine/dfine_hgnetv2_m_custom.yml`.
-
-## Evaluation
-
-Evaluate a checkpoint trained with the public configuration:
+To run on multiple GPUs:
 
 ```bash
-python train.py -c configs/d2q_moe/d2q_m_public.yml --device cuda:0 --test-only --resume path/to/public_checkpoint.pth
+torchrun --nproc_per_node=2 train.py -c configs/standard_training/d2q-moe/substation.yml --seed 0
 ```
+
+## Testing
+
+Set the validation dataset paths to your test split when evaluating held-out test data. Replace `path/to/checkpoint.pth` with the trained checkpoint.
+
+```bash
+python train.py -c configs/standard_training/d2q-moe/substation.yml --resume path/to/checkpoint.pth --test-only --device cuda:0
+python train.py -c configs/standard_training/d2q-moe/gomes.yml --resume path/to/checkpoint.pth --test-only --device cuda:0
+```
+
+The YAML files define output directories. Use `--output-dir` to override them.
+
+## Acknowledgements
+
+This implementation builds upon DEIM, D-FINE and HGNetv2. See [LICENSE](LICENSE) and the source headers for licensing information.

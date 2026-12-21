@@ -125,7 +125,7 @@ class CocoDetection_Cache(torchvision.datasets.CocoDetection):
                     # 情况2: RLE 格式 (dict with 'counts' and 'size') 
                     elif isinstance(seg, dict) and 'counts' in seg:    
                         # RLE 需要解码、缩放、再编码
-                        from pycocotools import mask as mask_util
+                        from pycocoeval import mask as mask_util
   
                         # 解码 RLE 到二值 mask     
                         mask = mask_util.decode(seg)  # (h0, w0)
@@ -195,7 +195,7 @@ class CocoDetection_Cache(torchvision.datasets.CocoDetection):
 # class CocoDetection(torchvision.datasets.CocoDetection, DetDataset):
 class CocoDetection(CocoDetection_Cache, DetDataset):   
     __inject__ = ['transforms', ]
-    __share__ = ['remap_mscoco_category', 'cache_imgsz', 'ram_cache', 'num_classes']     
+    __share__ = ['remap_mscoco_category', 'cache_imgsz', 'ram_cache', 'num_classes', 'text_cache_file']     
     
     def __init__(   
         self, 
@@ -207,6 +207,7 @@ class CocoDetection(CocoDetection_Cache, DetDataset):
         cache_imgsz=None,
         ram_cache=False,
         num_classes=None,
+        text_cache_file: Optional[str] = None,   
         defer_ram_cache=False,
     ):
         super(CocoDetection, self).__init__(
@@ -224,6 +225,8 @@ class CocoDetection(CocoDetection_Cache, DetDataset):
         self.return_masks = return_masks
         self.remap_mscoco_category = remap_mscoco_category     
         self.num_classes = num_classes     
+        self._text_cache_file = text_cache_file
+        self._text_cache: Optional[Dict[str, torch.Tensor]] = None     
         self._validate_num_classes()    
    
     def _validate_num_classes(self):   
@@ -336,6 +339,26 @@ class CocoDetection(CocoDetection_Cache, DetDataset):
     def detect_text_list(self) -> List[str]:     
         return self.text_list
 
+    @property     
+    def text_cache(self) -> Dict[str, torch.Tensor]:
+        if self._text_cache is None:
+            if self._text_cache_file is None:    
+                raise RuntimeError("CocoDetection.text_cache requires text_cache_file to be set.") 
+
+            from ...misc.ov_text_cache import load_text_cache_payload
+
+            payload = load_text_cache_payload(  
+                torch.load(Path(self._text_cache_file), map_location="cpu"),
+                self._text_cache_file,
+            )
+            categories = payload["categories"]
+            text_feats = payload["text_feats"]     
+            self._text_cache = {
+                category: text_feats[index]
+                for index, category in enumerate(categories) 
+            }
+    
+        return self._text_cache
 
 
 def convert_coco_poly_to_mask(segmentations, height, width): 
@@ -363,7 +386,7 @@ def convert_coco_poly_to_mask(segmentations, height, width):
                 continue
         
         try:    
-            # import pycocotools.mask as coco_mask  
+            # import pycocoeval.mask as coco_mask  
             # rles = coco_mask.frPyObjects(polygons, height, width)
             # mask = coco_mask.decode(rles)
 

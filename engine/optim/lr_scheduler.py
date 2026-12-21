@@ -6,7 +6,7 @@ Copyright (c) 2024 The DEIM Authors. All Rights Reserved.
 import math    
 from functools import partial  
 import matplotlib.pyplot as plt    
-from ..misc.runtime_utils import plt_settings, TryExcept
+from ..extre_module.utils import plt_settings, TryExcept
 from ..logger_module import get_logger
  
 RED, GREEN, BLUE, YELLOW, ORANGE, CYAN, MAGENTA, LAVENDER, GOLD, RESET = "\033[91m", "\033[92m", "\033[94m", "\033[93m", "\033[38;5;208m", "\033[96m", "\033[95m", "\033[38;5;147m", "\033[38;5;220m", "\033[0m"     
@@ -108,6 +108,34 @@ def flat_cosine_schedule(total_iter, warmup_iter, flat_iter, no_aug_iter, curren
         return min_lr + (init_lr - min_lr) * cosine_decay     
 
 
+def flat_cosine_schedule_by_epoch(
+    total_epochs,
+    warmup_iter,
+    flat_epochs,
+    no_aug_epochs,
+    current_iter,
+    epoch_progress,
+    init_lr,
+    min_lr,
+):
+    """AFSS-safe schedule using real update steps for warmup and epoch progress afterwards."""
+    if warmup_iter > 0 and current_iter <= warmup_iter:
+        return init_lr * (current_iter / float(warmup_iter)) ** 2
+
+    if epoch_progress <= flat_epochs:
+        return init_lr
+
+    no_aug_start_epoch = max(float(total_epochs - no_aug_epochs), float(flat_epochs))
+    if epoch_progress >= no_aug_start_epoch:
+        return min_lr
+
+    cosine_epochs = no_aug_start_epoch - float(flat_epochs)
+    if cosine_epochs <= 0:
+        return min_lr
+
+    cosine_progress = (epoch_progress - float(flat_epochs)) / cosine_epochs
+    cosine_decay = 0.5 * (1 + math.cos(math.pi * cosine_progress))
+    return min_lr + (init_lr - min_lr) * cosine_decay
      
 
 class FlatCosineLRScheduler:
@@ -204,6 +232,13 @@ class FlatCosineLRScheduler:
 
         # **4. 绑定 `flat_cosine_schedule` 计算函数**
         self.lr_func = partial(flat_cosine_schedule, total_iter, warmup_iter, flat_iter, no_aug_iter)
+        self.epoch_lr_func = partial(
+            flat_cosine_schedule_by_epoch,
+            self.total_epochs,
+            self.warmup_iter,
+            self.flat_epochs,
+            self.no_aug_epochs,
+        )
 
         for i, _ in enumerate(optimizer.param_groups):     
             plot_lr_schedule(total_iter, warmup_iter, flat_iter, no_aug_iter, self.base_lrs[i], self.min_lrs[i], lr_scyedule_save_path / f"lr_schedule_{i}.png")
@@ -217,12 +252,33 @@ class FlatCosineLRScheduler:
     def get_external_lr_scale(self):    
         return self.external_lr_scale   
 
-    def step(self, current_iter, optimizer):
-        """Update the current fixed-loader schedule and any metric LR scale."""
-        for i, group in enumerate(optimizer.param_groups):
-            scheduled_lr = self.lr_func(current_iter, self.base_lrs[i], self.min_lrs[i])
-            group["lr"] = scheduled_lr * self.external_lr_scale
-        return optimizer
+    def step(self, current_iter, optimizer, *, epoch=None, step_in_epoch=None, epoch_steps=None):
+        """
+        Updates the learning rate of the optimizer at the current iteration.
+
+        Args:  
+            current_iter (int): Current iteration.    
+            optimizer (torch.optim.Optimizer): Optimizer instance.    
+        """
+        use_epoch_progress = epoch is not None and step_in_epoch is not None and epoch_steps is not None
+        if use_epoch_progress:
+            epoch_steps = max(int(epoch_steps), 1)
+            epoch_progress = float(epoch) + float(step_in_epoch) / epoch_steps
+
+        # 遍历优化器中的参数组，更新学习率
+        for i, group in enumerate(optimizer.param_groups):   
+            if use_epoch_progress:
+                scheduled_lr = self.epoch_lr_func(
+                    current_iter,
+                    epoch_progress,
+                    self.base_lrs[i],
+                    self.min_lrs[i],
+                )
+            else:
+                # Preserve the original fixed-length schedule exactly for non-AFSS callers.
+                scheduled_lr = self.lr_func(current_iter, self.base_lrs[i], self.min_lrs[i])
+            group["lr"] = scheduled_lr * self.external_lr_scale # 计算并设置新学习率
+        return optimizer # 返回更新后的优化器
 
   
 class MetricLrReducer:    

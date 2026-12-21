@@ -1,0 +1,199 @@
+print_freq: 400
+checkpoint_freq: 12
+plot_train_batch_freq: 12
+sync_bn: true
+find_unused_parameters: true
+verbose_type: origin
+use_amp: false
+scaler:
+  type: GradScaler
+  enabled: true
+use_ema: true
+ema:
+  type: ModelEMA
+  decay: 0.9999
+  warmups: 1000
+  start: 0
+cache_imgsz: 640
+ram_cache: true
+yolo_metrice: true
+task: detection
+evaluator:
+  type: CocoEvaluator
+  iou_types:
+  - bbox
+  using_tiny_metrice: false
+  using_vtiny_metrice: false
+num_classes: 15
+remap_mscoco_category: false
+multimodal_cache_share_memory: true
+epoches: 140
+clip_max_norm: 0.1
+optimizer:
+  type: AdamW
+  params:
+  - params: ^(?=.*backbone)(?!.*(bn|norm)).*$
+    lr: 4.0e-05
+  - params: ^(?=.*(?:norm|bn)).*$
+    weight_decay: 0.0
+  lr: 0.0004
+  betas:
+  - 0.9
+  - 0.999
+  weight_decay: 0.0001
+lr_scheduler:
+  type: MultiStepLR
+  milestones:
+  - 500
+  gamma: 0.1
+lr_warmup_scheduler:
+  type: LinearWarmup
+  warmup_duration: 500
+model: DEIM_MG
+criterion: DEIMCriterion
+postprocessor: PostProcessor
+use_focal_loss: true
+eval_spatial_size:
+- 640
+- 640
+lrsheduler: flatcosine
+lr_gamma: 0.5
+warmup_iter: 2000
+flat_epoch: 58
+no_aug_epoch: 12
+PostProcessor:
+  num_top_queries: 300
+DEIM_MG:
+  yaml_path: configs/models/d2q-moe/dfine-m-rgbd-radf-p4-gtdmoe.yaml
+  decoder_type: SRQMDFINETransformer
+  decoder_args:
+    gqrc_scale: 0.2
+    gqrc_hidden_dim: 64
+    gqrc_detach_boxes: true
+    class_prior_hidden_dim: 128
+    class_prior_scale: 0.1
+train_dataloader:
+  type: DataLoader
+  dataset:
+    type: MultimodalCocoDetection
+    return_masks: false
+    npy_size_mismatch: resize
+    transforms:
+      type: MultimodalCompose
+      ops:
+      - type: MultimodalMosaic
+        output_size: 320
+        rotation_range: 10
+        translation_range:
+        - 0.1
+        - 0.1
+        scaling_range:
+        - 0.5
+        - 1.5
+        probability: 1.0
+        fill_value: 0
+        use_cache: false
+        max_cached_images: 50
+        random_pop: true
+      - type: RandomPhotometricDistort
+        p: 0.5
+      - type: RandomZoomOut
+        fill: 0
+      - type: RandomIoUCrop
+        p: 0.8
+      - type: SanitizeBoundingBoxes
+        min_size: 1
+      - type: RandomHorizontalFlip
+      - type: Resize
+        size:
+        - 640
+        - 640
+      - type: SanitizeBoundingBoxes
+        min_size: 1
+      - type: ConvertPILImage
+        dtype: float32
+        scale: true
+      - type: NormalizeNPYMinMax
+      - type: ConvertBoxes
+        fmt: cxcywh
+        normalize: true
+      policy:
+        name: stop_epoch
+        epoch:
+        - 4
+        - 58
+        - 128
+        ops:
+        - MultimodalMosaic
+        - RandomPhotometricDistort
+        - RandomZoomOut
+        - RandomIoUCrop
+      mosaic_prob: 0.5
+  collate_fn:
+    type: BatchMultimodalCollateFunction
+    base_size: 640
+    stop_epoch: 128
+    mixup_prob: 0.5
+    mixup_epochs:
+    - 4
+    - 58
+    base_size_repeat: null
+  shuffle: true
+  num_workers: 4
+  drop_last: true
+  pin_memory: true
+  total_batch_size: 6
+val_dataloader:
+  type: DataLoader
+  dataset:
+    type: MultimodalCocoDetection
+    return_masks: false
+    npy_size_mismatch: resize
+    transforms:
+      type: MultimodalCompose
+      ops:
+      - type: Resize
+        size:
+        - 640
+        - 640
+      - type: ConvertPILImage
+        dtype: float32
+        scale: true
+      - type: NormalizeNPYMinMax
+  collate_fn:
+    type: BatchMultimodalCollateFunction
+  shuffle: false
+  num_workers: 4
+  drop_last: false
+  pin_memory: true
+  total_batch_size: 6
+DEIMCriterion:
+  weight_dict:
+    loss_mal: 1
+    loss_bbox: 5
+    loss_giou: 2
+    loss_fgl: 0.15
+    loss_ddf: 1.5
+    loss_tada_center: 0.25
+    loss_tada_boundary: 0.5
+    loss_tada_balance: 0.01
+    loss_class_prior: 0.2
+  losses:
+  - mal
+  - boxes
+  - local
+  - task_depth_adapter
+  - class_prior
+  alpha: 0.75
+  gamma: 1.5
+  reg_max: 32
+  matcher:
+    type: HungarianMatcher
+    weight_dict:
+      cost_class: 2
+      cost_bbox: 5
+      cost_giou: 2
+    alpha: 0.25
+    gamma: 2.0
+AFSS:
+  enabled: false

@@ -11,8 +11,6 @@ import torch.nn.functional as F
 import os, re     
 from .common import FrozenBatchNorm2d    
 from ..core import register
-from ..extre_module.custom_nn.attention.ema import EMA
-from ..extre_module.custom_nn.attention.simam import SimAM
 from ..misc.dist_utils import Multiprocess_sync, is_dist_available_and_initialized
 from ..logger_module import get_logger
  
@@ -348,24 +346,6 @@ class HG_Block(nn.Module):
             att = EseModule(out_chs)  # ESE注意力模块  
             self.aggregation = nn.Sequential(     
                 aggregation_conv,
-                att,
-            )     
-        elif agg == 'ema': # ema注意力 
-            aggregation_conv = ConvBNAct(
-                total_chs, out_chs, kernel_size=1, stride=1, use_lab=use_lab
-            )
-            att = EMA(out_chs)   
-            self.aggregation = nn.Sequential(   
-                aggregation_conv,
-                att,     
-            )  
-        elif agg == 'simam': # simam注意力
-            aggregation_conv = ConvBNAct(
-                total_chs, out_chs, kernel_size=1, stride=1, use_lab=use_lab  
-            )
-            att = SimAM()
-            self.aggregation = nn.Sequential(     
-                aggregation_conv, 
                 att,
             )     
         else:

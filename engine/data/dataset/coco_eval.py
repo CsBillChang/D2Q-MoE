@@ -2,19 +2,18 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 COCO evaluator that works in distributed mode.
 Mostly copy-paste from https://github.com/pytorch/vision/blob/edfd5a7/references/detection/coco_eval.py
-The difference is that there is less copy-pasting from pycocotools
+The difference is that there is less copy-pasting from pycocoeval
 in the end of the file, as python3 can suppress prints with contextlib
 """     
 import os, time, cv2 
 import contextlib
-import inspect
 import copy     
 import numpy as np   
 import torch
      
-from pycocotools.cocoeval import COCOeval
-from pycocotools.coco import COCO    
-import pycocotools.mask as mask_util
+from pycocoeval.cocoeval import COCOeval
+from pycocoeval.coco import COCO    
+import pycocoeval.mask as mask_util
 from ...core import register
 from ...misc import dist_utils
 from ...logger_module import get_logger   
@@ -59,7 +58,7 @@ class CocoEvaluator(object):
                 # bbox 等使用原始 GT
                 self.coco_gt[iou_type] = copy.deepcopy(coco_gt)  
             
-            self.coco_eval[iou_type] = self._make_coco_eval(   
+            self.coco_eval[iou_type] = COCOeval(   
                 copy.deepcopy(self.coco_gt[iou_type]),
                 iouType=iou_type,
                 using_tiny_metrice=self.using_tiny_metrice,    
@@ -70,24 +69,10 @@ class CocoEvaluator(object):
         self.img_ids = []  
         self.eval_imgs = {k: [] for k in iou_types}   
 
-    @staticmethod
-    def _make_coco_eval(coco_gt, iouType, using_tiny_metrice=False, using_vtiny_metrice=False, max_dets=100):
-        """Preserve local extended evaluators and accept standard pycocotools."""
-        parameters = inspect.signature(COCOeval.__init__).parameters
-        if 'using_tiny_metrice' in parameters:
-            return COCOeval(coco_gt, iouType=iouType, using_tiny_metrice=using_tiny_metrice,
-                            using_vtiny_metrice=using_vtiny_metrice, max_dets=max_dets)
-        if using_tiny_metrice or using_vtiny_metrice:
-            raise ValueError('Tiny-object metrics require an extended COCOeval installation; use standard bbox metrics for this public baseline.')
-        evaluator = COCOeval(coco_gt, iouType=iouType)
-        if iouType != 'keypoints':
-            evaluator.params.maxDets = [1, 10, int(max_dets)]
-        return evaluator
-
     def cleanup(self):   
         self.coco_eval = {}   
         for iou_type in self.iou_types:     
-            self.coco_eval[iou_type] = self._make_coco_eval( 
+            self.coco_eval[iou_type] = COCOeval( 
                 copy.deepcopy(self.coco_gt[iou_type]),    
                 iouType=iou_type,
                 using_tiny_metrice=self.using_tiny_metrice,     
@@ -104,7 +89,7 @@ class CocoEvaluator(object):
         for iou_type in self.iou_types:   
             results = self.prepare(predictions, iou_type) 
      
-            # suppress pycocotools prints    
+            # suppress pycocoeval prints    
             with open(os.devnull, 'w') as devnull:
                 with contextlib.redirect_stdout(devnull):     
                     coco_dt = COCO.loadRes(self.coco_gt[iou_type], results) if results else COCO()
@@ -114,13 +99,7 @@ class CocoEvaluator(object):
             coco_eval.params.imgIds = list(img_ids)
             with open(os.devnull, 'w') as devnull:  
                 with contextlib.redirect_stdout(devnull):
-                    if hasattr(coco_eval, 'evaluate_'):
-                        eval_imgs = coco_eval.evaluate_()
-                    else:
-                        coco_eval.evaluate()
-                        params = coco_eval.params
-                        categories = len(params.catIds) if params.useCats else 1
-                        eval_imgs = np.asarray(coco_eval.evalImgs, dtype=object).reshape(categories, len(params.areaRng), len(params.imgIds))   
+                    eval_imgs = coco_eval.evaluate_()   
 
             self.eval_imgs[iou_type].append(eval_imgs)  
     
@@ -129,10 +108,7 @@ class CocoEvaluator(object):
             self.eval_imgs[iou_type] = np.concatenate(self.eval_imgs[iou_type], 2)
             all_img_ids = dist_utils.all_gather(self.img_ids)     
             all_eval_imgs = dist_utils.all_gather(self.eval_imgs[iou_type])
-            if hasattr(self.coco_eval[iou_type], 'create_common_coco_eval'):
-                self.coco_eval[iou_type].create_common_coco_eval(all_img_ids, all_eval_imgs)
-            else:
-                create_common_coco_eval(self.coco_eval[iou_type], self.img_ids, self.eval_imgs[iou_type])
+            self.coco_eval[iou_type].create_common_coco_eval(all_img_ids, all_eval_imgs)
 
     def accumulate(self): 
         with open(os.devnull, 'w') as devnull:

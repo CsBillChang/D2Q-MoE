@@ -3,7 +3,7 @@ Copyright (c) 2024 The D-FINE Authors. All Rights Reserved.
 """  
 
 import copy, torch, thop, time, os
-   
+from calflops import calculate_flops   
 from typing import Tuple     
 from ..logger_module import get_logger
 
@@ -11,16 +11,45 @@ RED, GREEN, BLUE, YELLOW, ORANGE, RESET = "\033[91m", "\033[92m", "\033[94m", "\
 logger = get_logger(__name__)  
    
      
+class _TensorInputDict(dict):     
+    """Dict input wrapper compatible with profilers that call `.to(device)` on each arg."""
+  
+    @staticmethod
+    def _move(value, device):
+        if hasattr(value, "to"):     
+            return value.to(device)    
+        if isinstance(value, dict):
+            return {k: _TensorInputDict._move(v, device) for k, v in value.items()}     
+        if isinstance(value, list):  
+            return [_TensorInputDict._move(v, device) for v in value]     
+        if isinstance(value, tuple):
+            return tuple(_TensorInputDict._move(v, device) for v in value)  
+        return value
+
+    def to(self, device):
+        return _TensorInputDict({k: self._move(v, device) for k, v in self.items()})    
 
 
+def _is_multimodal_profile_model(model: torch.nn.Module) -> bool:
+    backbone = getattr(model, "backbone", None) 
+    if backbone is None or not hasattr(backbone, "children"):  
+        return False
+     
+    for module in list(backbone.children())[:4]:
+        if module.__class__.__name__ in {"GetRGBModalityTensor", "GetNPYModalityTensor"}:    
+            return True  
+    return False
 
 
-def _build_profile_inputs(input_shape, device, model=None):
-    rgb = torch.randn(size=input_shape, device=device)
-    if getattr(model, 'expects_multimodal_input', False):
-        depth = torch.randn((input_shape[0], 1, *input_shape[-2:]), device=device)
-        return ({'rgb': rgb, 'npy': depth},)
-    return (rgb,)
+def _build_profile_inputs(input_shape: Tuple[int, int, int, int], device: torch.device, multimodal: bool):
+    b, _, h, w = input_shape
+    if multimodal:     
+        return (_TensorInputDict({
+            "rgb": torch.randn(size=(b, 3, h, w), device=device), 
+            "npy": torch.randn(size=(b, 1, h, w), device=device),
+        }),)   
+    
+    return (torch.randn(size=input_shape, device=device),)  
  
 def stats(   
     cfg,    
@@ -40,18 +69,29 @@ def stats(
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     
     model_for_info.to(device)   
-    profile_inputs = _build_profile_inputs(input_shape, device, model_for_info)
+    is_multimodal_model = _is_multimodal_profile_model(model_for_info)
+    profile_inputs = _build_profile_inputs(input_shape, device, is_multimodal_model)
     flops, macs = None, None     
 
     try:
-        from calflops import calculate_flops
-        flops, macs, _ = calculate_flops(
-            model=model_for_info, 
-            input_shape=input_shape,
-            output_as_string=True,   
-            output_precision=4,
-            print_detailed=False
-        )
+        if is_multimodal_model:
+            flops, macs, _ = calculate_flops( 
+                model=model_for_info, 
+                input_shape=None,
+                args=list(profile_inputs),  
+                kwargs={},   
+                output_as_string=True,
+                output_precision=4,     
+                print_detailed=False
+            )    
+        else:
+            flops, macs, _ = calculate_flops(
+                model=model_for_info, 
+                input_shape=input_shape,
+                output_as_string=True,   
+                output_precision=4,
+                print_detailed=False
+            )
     except Exception:     
         logger.warning(RED + "calculate_flops failed.. using thop instead.." + RESET)
 

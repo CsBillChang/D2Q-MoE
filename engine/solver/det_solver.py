@@ -19,10 +19,14 @@ import torch
 from ..misc import dist_utils, stats, get_weight_size
     
 from ._solver import BaseSolver, ModelSaverFunc
-from .det_engine import train_one_epoch, evaluate    
+from .det_engine import train_one_epoch, distill_one_epoch, evaluate    
+from .afss import AFSSController
 from .baseline_log_monitor import BaselineLogMonitor
+from .sample_adapter import move_samples_to_device, select_model_input, select_model_input_for_model 
 from ..optim.lr_scheduler import FlatCosineLRScheduler, MetricLrReducer 
 from ..logger_module import get_logger    
+from ..extre_module.torch_utils import FeatureExtractor
+from ..extre_module.distill_utils import FeatureLoss, DETRLogicLoss, DETRMutilDecoderLogicLoss  
 
 RED, GREEN, BLUE, YELLOW, ORANGE, RESET = "\033[91m", "\033[92m", "\033[94m", "\033[93m", "\033[38;5;208m", "\033[0m"    
 logger = get_logger(__name__)   
@@ -34,6 +38,9 @@ class DetSolver(BaseSolver):
     def __init__(self, cfg):   
         super().__init__(cfg)    
         self.best_stat = self._default_best_stat()
+        self.afss = None     
+        self.afss_update_dataloader = None
+        self._pending_afss_state = None 
         self.metric_lr_reducer = None   
         self._pending_metric_lr_reducer_state = None
         self.baseline_log_monitor = None   
@@ -56,9 +63,12 @@ class DetSolver(BaseSolver):
 
     def state_dict(self):
         state = super().state_dict()    
+        state.pop('afss', None)
         self._ensure_best_stat()
         state['best_stat'] = copy.deepcopy(self.best_stat)
         state['global_train_step'] = int(getattr(self, 'global_train_step', 0))
+        if getattr(self, 'afss', None) is not None:
+            state['afss_state'] = self.afss.state_dict() 
         if getattr(self, 'metric_lr_reducer', None) is not None:
             state['metric_lr_reducer_state'] = self.metric_lr_reducer.state_dict()  
         return state    
@@ -87,6 +97,11 @@ class DetSolver(BaseSolver):
             self.best_stat = copy.deepcopy(loaded_best_stat)  
         else:    
             self.best_stat = self._default_best_stat()
+        if 'afss_state' in state:  
+            if self.afss is not None:
+                self.afss.load_state_dict(state['afss_state'])
+            else:
+                self._pending_afss_state = copy.deepcopy(state['afss_state'])
         if 'metric_lr_reducer_state' in state:
             reducer_state = copy.deepcopy(state['metric_lr_reducer_state'])
             if self.metric_lr_reducer is not None:    
@@ -327,20 +342,244 @@ class DetSolver(BaseSolver):
             logger.info(f'  {k}: {v:.4f}')
         logger.info(f'Initialized best_stat from resume eval: {self.best_stat}')
 
+    def _build_afss(self):
+        afss_cfg = self.cfg.yaml_cfg.get('AFSS', {})     
+        if not afss_cfg.get('enabled', False):    
+            return   
 
-
-    
-
-    
-  
+        if self.afss is None:
+            controller_params = set(inspect.signature(AFSSController.__init__).parameters.keys()) - {'self'}   
+            controller_kwargs = {k: v for k, v in afss_cfg.items() if k in controller_params}
+            self.afss = AFSSController(**controller_kwargs)
+            total_samples = len(getattr(self.train_dataloader.dataset, 'base_dataset', self.train_dataloader.dataset))     
+            self.afss.initialize_states(total_samples=total_samples)
+ 
+        if self.afss_update_dataloader is None and 'afss_update_dataloader' in self.cfg.yaml_cfg:     
+            self.afss_update_dataloader = dist_utils.warp_loader(     
+                self.cfg.build_dataloader('afss_update_dataloader'),    
+                shuffle=False,  
+            ) 
    
+        self._restore_afss_state_if_needed()     
 
+    def _restore_afss_state_if_needed(self):  
+        if self.afss is None:
+            return
 
+        pending_state = getattr(self, '_pending_afss_state', None)     
+        if pending_state is not None:
+            self.afss.load_state_dict(pending_state)
+            self._pending_afss_state = None    
+            return 
   
+        resume_path = getattr(self.cfg, 'resume', None)  
+        if not resume_path:
+            return   
+  
+        if resume_path.startswith('http'):   
+            state = torch.hub.load_state_dict_from_url(resume_path, map_location='cpu')
+        else:
+            state = torch.load(resume_path, map_location='cpu', weights_only=False)
+
+        if 'afss_state' in state:  
+            self.afss.load_state_dict(state['afss_state'])   
+
+    def _log_afss_active_subset(self, epoch, selected_indices):   
+        logger.info(
+            ORANGE
+            + f"[AFSS][Epoch {epoch}] active subset={len(selected_indices)}/{len(self.afss.states)}"
+            + RESET   
+        )
     
-    def fit(self, cfg_str=""):
-        """Train the public RGB baseline using the current local solver path."""
+    def _log_afss_refresh_summary(self, epoch, before_counts, after_counts, selected_count):
+        logger.info(  
+            ORANGE 
+            + (     
+                f"[AFSS][Epoch {epoch}] refresh complete | "
+                f"selected={selected_count} | " 
+                f"easy {before_counts['easy']} -> {after_counts['easy']} | "
+                f"moderate {before_counts['moderate']} -> {after_counts['moderate']} | "
+                f"hard {before_counts['hard']} -> {after_counts['hard']}"    
+            )
+            + RESET
+        )
+
+    def _should_dump_afss_refresh_json(self):   
+        cfg = getattr(self, 'cfg', None)
+        afss_cfg = getattr(cfg, 'yaml_cfg', {}).get('AFSS', {}) if cfg is not None else {}    
+        return bool(afss_cfg.get('dump_refresh_json', False))
+    
+    def _resolve_afss_base_dataset(self):     
+        dataset = getattr(self.train_dataloader, 'dataset', None)     
+        visited = set()     
+        while dataset is not None and id(dataset) not in visited:    
+            visited.add(id(dataset))
+            if hasattr(dataset, 'base_dataset'):
+                dataset = dataset.base_dataset     
+                continue
+            if hasattr(dataset, 'dataset'):
+                dataset = dataset.dataset   
+                continue
+            break
+        return dataset
+  
+    def _resolve_afss_image_path(self, idx): 
+        dataset = self._resolve_afss_base_dataset()
+        if dataset is None:
+            return None
+
+        try:    
+            image_id = dataset.ids[int(idx)]
+            image_info = dataset.coco.loadImgs(image_id)[0]
+            file_name = image_info.get('file_name', None)   
+            if file_name is None:     
+                return None   
+            if file_name.startswith('/'):
+                return file_name 
+            img_folder = getattr(dataset, 'img_folder', None) or getattr(dataset, 'root', None)
+            if img_folder is None:
+                return file_name
+            return str((Path(img_folder) / file_name).resolve())
+        except Exception:     
+            return None
+   
+    def _build_afss_refresh_payload(self, epoch, after_counts):   
+        preview_indices = self.afss.select_indices_for_epoch(epoch + 1) 
+        active_images = []
+        for idx in preview_indices:
+            image_path = self._resolve_afss_image_path(idx)
+            if image_path is not None:
+                active_images.append(image_path)
+
+        image_entries = []
+        for idx, state in self.afss.states.items():
+            metrics = {
+                'box': {
+                    'precision': float(state['box_precision']),   
+                    'recall': float(state['box_recall']),
+                }     
+            }  
+            if state.get('has_mask_metrics', False):
+                metrics['mask'] = {
+                    'precision': float(state['mask_precision']),
+                    'recall': float(state['mask_recall']),    
+                } 
+
+            image_entries.append(  
+                {  
+                    'im_file': self._resolve_afss_image_path(idx), 
+                    'last_eval_epoch': int(state.get('last_eval_epoch', -1)),
+                    'last_used_epoch': int(state.get('last_used_epoch', -1)),
+                    'level': self.afss.level_for_index(idx),
+                    'metrics': metrics, 
+                    'task_score': float(state.get('score', state.get('precision', 0.0))),  
+                }  
+            )
+
+        image_entries.sort(key=lambda item: (item['task_score'], item['im_file'] or ''))
+
+        return { 
+            'active_count': len(preview_indices),    
+            'active_images': active_images, 
+            'counts': {k: int(v) for k, v in after_counts.items()},
+            'epoch': int(epoch),
+            'images': image_entries,   
+            'thresholds': {   
+                'easy': float(self.afss.easy_threshold),
+                'moderate': float(self.afss.moderate_threshold), 
+            },
+        }
+
+    def _dump_afss_refresh_json(self, epoch, after_counts):
+        if not self._should_dump_afss_refresh_json():     
+            return 
+        if not self.output_dir or not dist_utils.is_main_process(): 
+            return     
+
+        afss_dir = self.output_dir / 'afss'  
+        afss_dir.mkdir(parents=True, exist_ok=True)   
+        payload = self._build_afss_refresh_payload(epoch, after_counts)
+        json_path = afss_dir / f'refresh_epoch{epoch:04d}.json'
+        with json_path.open('w') as f:
+            json.dump(payload, f, indent=2) 
+
+    @staticmethod
+    def _flatten_afss_updates(gathered_updates):
+        merged = []
+        for updates in gathered_updates:
+            merged.extend(updates)    
+        return merged
+  
+    @torch.no_grad()
+    def _refresh_afss_scores(self, epoch):
+        if self.afss is None or self.afss_update_dataloader is None:
+            return   
+
+        module = self.ema.module if self.ema else self.model
+        was_training = module.training
+        module.eval()
+    
+        before_counts = self.afss.level_counts()  
+        self.afss_update_dataloader.set_epoch(epoch)     
+        if hasattr(self.afss_update_dataloader.sampler, 'set_epoch'):    
+            self.afss_update_dataloader.sampler.set_epoch(epoch)    
+
+        local_updates = []
+        for samples, targets in self.afss_update_dataloader:
+            samples = move_samples_to_device(samples, self.device, non_blocking=True)    
+            size_source = select_model_input(samples, key='rgb') 
+            model_inputs = select_model_input_for_model(samples, model=module, key='rgb')
+            targets = [{k: v.to(self.device, non_blocking=True) for k, v in t.items()} for t in targets]
+            outputs = module(model_inputs)  
+            current_sizes = torch.stack(
+                [
+                    torch.tensor([size_source.shape[-1], size_source.shape[-2]], device=self.device)
+                    for _ in targets   
+                ],   
+                dim=0,   
+            )
+            results = self.postprocessor(outputs, current_sizes, for_eval=True)     
+            for target, result in zip(targets, results):
+                idx = int(target['idx'].item())  
+                box_precision, box_recall = self.afss.compute_image_precision_recall(
+                    result,
+                    target,
+                    self.afss.iou_threshold,
+                    self.afss.conf_threshold,    
+                )
+                mask_precision, mask_recall = self.afss.compute_image_mask_precision_recall(   
+                    result, 
+                    target,
+                    self.afss.iou_threshold,
+                    self.afss.conf_threshold,
+                )
+                local_updates.append((idx, box_precision, box_recall, mask_precision, mask_recall))
+
+        merged_updates = local_updates
+        if dist_utils.is_dist_available_and_initialized():  
+            merged_updates = self._flatten_afss_updates(dist_utils.all_gather(local_updates))
+
+        for idx, box_precision, box_recall, mask_precision, mask_recall in merged_updates: 
+            self.afss.update_image_metrics(   
+                idx,   
+                box_precision=box_precision,
+                box_recall=box_recall,     
+                mask_precision=mask_precision,   
+                mask_recall=mask_recall,   
+                eval_epoch=epoch,
+            )
+
+        after_counts = self.afss.level_counts() 
+        self._dump_afss_refresh_json(epoch, after_counts)     
+        selected_count = len(getattr(self.train_dataloader.dataset, 'active_indices', [])) or len(self.train_dataloader.dataset)
+        self._log_afss_refresh_summary(epoch, before_counts, after_counts, selected_count)     
+
+        if was_training:
+            module.train()
+    
+    def fit(self, cfg_str):
         self.train()
+        self._build_afss()  
         self._ensure_global_train_step()
         args = self.cfg
  
@@ -370,6 +609,7 @@ class DetSolver(BaseSolver):
         # print(f'number of trainable parameters: {n_parameters}')  
         logger.info(f'number of trainable parameters: {n_parameters}')
 
+        self.criterion.set_model(self.model)
         self._ensure_best_stat() 
         # evaluate again before resume training
         if self.last_epoch > 0:
@@ -392,6 +632,11 @@ class DetSolver(BaseSolver):
 
             self.train_dataloader.set_epoch(epoch)
             self.criterion.set_epoch(epoch)     
+            if self.afss is not None:   
+                selected_indices = self.afss.select_indices_for_epoch(epoch)
+                self.train_dataloader.dataset.set_active_indices(selected_indices)  
+                self.afss.mark_selected_indices(selected_indices, epoch)
+                self._log_afss_active_subset(epoch, selected_indices)
 
             if hasattr(self.train_dataloader.sampler, 'set_epoch'):    
                 self.train_dataloader.sampler.set_epoch(epoch)    
@@ -428,6 +673,7 @@ class DetSolver(BaseSolver):
                 verbose_type=args.verbose_type, 
                 use_amp_fallback_fp32=args.use_amp_fallback_fp32,    
                 global_step_start=epoch_start_step,
+                afss_epoch_schedule=self.afss is not None,
             )
             self.global_train_step = epoch_start_step + epoch_steps
 
@@ -435,6 +681,8 @@ class DetSolver(BaseSolver):
                 torch.cuda.empty_cache()   
                 gc.collect()
 
+            if self.afss is not None and self.afss.should_refresh_scores(epoch):   
+                self._refresh_afss_scores(epoch)    
 
             if not self.self_lr_scheduler:  # update by epoch 
                 if self.lr_warmup_scheduler is None or self.lr_warmup_scheduler.finished(): 
@@ -514,10 +762,401 @@ class DetSolver(BaseSolver):
 
         return
    
-
+    def _load_onnx_model(self):     
+        """加载ONNX模型"""
+        import onnxruntime as ort  
    
+        logger.info(f"Loading ONNX Model: {self.cfg.path}")
+        model = ort.InferenceSession(self.cfg.path)  
+        logger.info(f"Using device: {ort.get_device()}") 
+    
+        return {'onnx': model}
 
+    def _load_engine_model(self, mode):
+        """加载TensorRT Engine模型"""
+        if mode == 'det':   
+            from tools.inference.detect.trt_inf import TRTInference
+        elif mode == 'mask':     
+            from tools.inference.segment.trt_inf import TRTInference
+        else:
+            raise ValueError(f"不支持的模式: {mode}")    
+        
+        logger.info(f"Loading Engine Model: {self.cfg.path}") 
+        model = TRTInference(self.cfg.path, device=self.device)  
+        logger.info(f"Using device: {self.device}")   
+     
+        return {'engine': model}   
+   
+    def _load_pth_model(self):    
+        """加载PyTorch模型"""
+        logger.info(f"Loading PyTorch Model: {self.cfg.path}")
+        
+        state = torch.load(self.cfg.path, map_location='cpu', weights_only=False) 
+        module = state['prune_model'].to(self.device)
+        module.deploy()
+ 
+        # 打印模型信息
+        _, model_info = stats(self.cfg, module=module)
+        logger.info(GREEN + f"Model Info(fused) {model_info}" + RESET)
+        get_weight_size(module)  
+        
+        return module    
 
+    def val_pt_onnx_engine(self, mode):     
+  
+        if self.cfg.path.endswith('onnx') or self.cfg.path.endswith('engine'):
+            self.cfg.yaml_cfg['val_dataloader']['total_batch_size'] = 1
+            self.cfg.yaml_cfg['eval_mask_ratio'] = 1   
+            logger.warning(RED + f"仅支持batch_size=1进行验证" + RESET)     
+ 
+        self.eval() 
+        # 根据模型格式加载不同的模型 
+        if self.cfg.path.endswith('onnx'):
+            model = self._load_onnx_model()
+        elif self.cfg.path.endswith('engine'):
+            model = self._load_engine_model(mode)
+        elif self.cfg.path.endswith('pth'):     
+            model = self._load_pth_model()
+        else:
+            raise ValueError(f"不支持的模型格式: {self.cfg.path}")     
+    
+        # 执行评估 
+        test_stats, coco_evaluator = evaluate(
+            model if isinstance(model, torch.nn.Module) else None,
+            self.criterion,  
+            self.postprocessor,
+            self.val_dataloader,
+            self.evaluator,
+            self.device, 
+            True,
+            self.output_dir, 
+            self.cfg.yolo_metrice,    
+            model if not isinstance(model, torch.nn.Module) else None  
+        ) 
+    
+        if self.output_dir:
+            dist_utils.save_on_master(coco_evaluator.coco_eval["bbox"].eval, self.output_dir / "eval.pth")
+
+        return    
+
+    def distill(self, student_cfg_str, teacher_cfg_str, teacher_cfg):
+        self.train()
+        self._ensure_global_train_step()
+        args = self.cfg
+
+        if dist_utils.is_main_process():
+            with open(self.output_dir / 'student_args.json', 'w') as json_file:
+                json_file.write(student_cfg_str)    
+            
+            with open(self.output_dir / 'teacher_args.json', 'w') as json_file:
+                json_file.write(teacher_cfg_str)
+        
+        # 计算 kd_loss_epoch     
+        if self.cfg.kd_loss_epoch < 0.0 or self.cfg.kd_loss_epoch > 1.0: 
+            logger.info(RED + f'kd_loss_epoch should be set within the range of 0 to 1, Now set {self.cfg.kd_loss_epoch}, reset 1.0' + RESET)   
+            self.cfg.kd_loss_epoch = 1.0
+        distill_epoch = int(self.cfg.kd_loss_epoch * args.epoches)
+        if self.cfg.kd_loss_epoch == 1.0:   
+            logger.info(RED + f'kd_loss_epoch set {self.cfg.kd_loss_epoch}, Distillation learning is used throughout the entire training process.' + RESET)  
+        else:
+            logger.info(RED + f'kd_loss_epoch set {self.cfg.kd_loss_epoch}, For the first {distill_epoch} epochs, use distillation for learning, and for the last {args.epoches - distill_epoch} epochs, train normally.' + RESET)    
+   
+        # 计算模型参数量、FLOPs 等统计信息 student 
+        logger.info(RED + '----------- student -----------' + RESET)
+        n_parameters, model_stats = stats(self.cfg)
+        print(model_stats) 
+
+        # 计算模型参数量、FLOPs 等统计信息 teacher
+        logger.info(RED + '----------- teacher -----------' + RESET)     
+        n_parameters, model_stats = stats(teacher_cfg)   
+        print(model_stats)     
+
+        student_is_Ultralytics = self.cfg.yaml_cfg['model'] in {'DEIM_MG', 'OVDEIM_MG'}
+        teacher_is_Ultralytics = teacher_cfg.yaml_cfg['model'] in {'DEIM_MG', 'OVDEIM_MG'}     
+        logger.info(RED + f'student_is_Ultralytics:{student_is_Ultralytics} teacher_is_Ultralytics:{teacher_is_Ultralytics}' + RESET)   
+
+        # teacher model init     
+        self.teacher_model = teacher_cfg.model  
+  
+        # NOTE: Must load_tuning_state before EMA instance building 
+        if teacher_cfg.tuning: 
+            logger.info(RED + f'Teahcer | Loading checkpoint from {teacher_cfg.tuning}' + RESET) 
+            checkpoint = torch.load(teacher_cfg.tuning, map_location='cpu') 
+            if 'ema' in checkpoint:
+                state = checkpoint['ema']['module']
+            else:    
+                state = checkpoint['model']
+            try:
+                self.teacher_model.load_state_dict(state)
+                logger.info(RED + f'Teahcer | Load checkpoint from {teacher_cfg.tuning} Success.✅' + RESET)     
+            except Exception as e:   
+                logger.error(f"{e} \n 教师模型所选择的配置文件对应的网络结构与指定的教师权重不一致，请检查或者重新训练。❌")
+                exit(0)
+
+        self.teacher_model = dist_utils.warp_model(   
+            self.teacher_model.to(self.device), sync_bn=teacher_cfg.sync_bn, find_unused_parameters=self.cfg.find_unused_parameters
+        )    
+  
+        del teacher_cfg
+
+        # 初始化学习率调度器   
+        self.self_lr_scheduler = False
+        if args.lrsheduler is not None:    
+            iter_per_epoch = len(self.train_dataloader)
+            logger.info("     ## Using Self-defined Scheduler-{} ## ".format(args.lrsheduler))  
+            self.lr_scheduler = FlatCosineLRScheduler(self.optimizer, args.lr_gamma, iter_per_epoch, total_epochs=args.epoches,     
+                                                warmup_iter=args.warmup_iter, flat_epochs=args.flat_epoch, no_aug_epochs=args.no_aug_epoch, lr_scyedule_save_path=self.output_dir)   
+            self.self_lr_scheduler = True   
+        self._build_metric_lr_reducer()
+        self._build_baseline_log_monitor(args.epoches)
+
+        # 统计需要训练的参数数量     
+        n_parameters = sum([p.numel() for p in self.model.parameters() if p.requires_grad])
+        logger.info(f'number of trainable parameters: {n_parameters}')   
+
+        feature_distill_criterion, logical_distill_criterion = None, None
+
+        # 特征蒸馏   
+        s_featureExt, t_featureExt = None, None
+        if args.kd_loss_type in ['feature', 'all']: 
+            logger.info(RED + '------------------- feature distill check!!!!! -------------------' + RESET)
+            logger.info(RED + f'feature distill select: {args.feature_loss_type}' + RESET)    
+            s_kd_layers, t_kd_layers = args.student_kd_layers, args.teacher_kd_layers 
+            s_featureExt, t_featureExt = FeatureExtractor(student_is_Ultralytics), FeatureExtractor(teacher_is_Ultralytics)   
+            s_featureExt.register_hooks(self.model, s_kd_layers)
+            t_featureExt.register_hooks(self.teacher_model, t_kd_layers)    
+    
+            # base_size = self.cfg.train_dataloader.collate_fn.base_size 
+            inputs = torch.randn((2, 3, *self.cfg.yaml_cfg['eval_spatial_size'])).to(self.device)    
+            self.model.eval()
+            self.teacher_model.eval()   
+            with torch.no_grad():   
+                _ = self.teacher_model(inputs)  
+                _ = self.model(inputs)
+            s_feature, t_feature = s_featureExt.get_features_in_order(), t_featureExt.get_features_in_order()
+   
+            del inputs, _    
+            
+            logger.info(RED + '------------------- student layer info -------------------' + RESET)  
+            for layer_name, feature in zip(s_kd_layers, s_feature):   
+                print(ORANGE + 'layer_name:' + GREEN + layer_name  + '   ' + ORANGE + 'feature_size:' + GREEN + f'{feature.size()}' + RESET)
+            
+            logger.info(RED + '------------------- teacher layer info -------------------' + RESET)    
+            for layer_name, feature in zip(t_kd_layers, t_feature):   
+                print(ORANGE + 'layer_name:' + GREEN + layer_name + '   ' + ORANGE + 'feature_size:' + GREEN + f'{feature.size()}' + RESET)
+            
+            check_feature_map_ok = True
+            logger.info(RED + "Check whether the levels of teachers and students match" + RESET)   
+            for s_layer_name, s_fea, t_layer_name, t_fea in zip(s_kd_layers, s_feature, t_kd_layers, t_feature):     
+                if s_fea.size(2) != t_fea.size(2) or s_fea.size(3) != t_fea.size(3):
+                    logger.info(ORANGE + 'student_layer_name:' + GREEN +  f'{s_layer_name}-[{s_fea.size(2)},{s_fea.size(3)}]  ' + ORANGE + 't_layer_name:' + GREEN + f'{t_layer_name}-[{t_fea.size(2)},{t_fea.size(3)}]  ' + RESET + 'featuremap size not match! please check.❌')  
+                    check_feature_map_ok = False    
+                else:  
+                    logger.info(ORANGE + 'student_layer_name:' + GREEN +  f'{s_layer_name}-[{s_fea.size(2)},{s_fea.size(3)}]  ' + ORANGE + 't_layer_name:' + GREEN + f'{t_layer_name}-[{t_fea.size(2)},{t_fea.size(3)}]  ' + RESET + 'featuremap size match!✅')     
+ 
+            if not check_feature_map_ok:
+                raise Exception(f'Please check the corresponding layers of the teacher model and the student model.')
+    
+            feature_distill_criterion = FeatureLoss([_.size(1) for _ in s_feature], [_.size(1) for _ in t_feature], args.feature_loss_type).to(self.device)
+            s_featureExt.remove_hooks()
+            t_featureExt.remove_hooks()     
+
+            logger.info(RED + '------------------- feature distill check finish!!!!! -------------------' + RESET)
+   
+        if args.kd_loss_type in ['logical', 'all']:
+            logger.info(RED + '------------------- logical distill check!!!!! -------------------' + RESET)  
+            logger.info(RED + f'logical distill select: {args.logical_loss_type}' + RESET)
+   
+            backup_dataloader = copy.deepcopy(self.train_dataloader) 
+            inputs, targets = next(iter(backup_dataloader))
+            inputs, targets = inputs.to(self.device), [{k: v.to(self.device, non_blocking=True) for k, v in t.items()} for t in targets]    
+            self.model.train()    
+            self.teacher_model.train()    
+            with torch.no_grad():
+                t_pred = self.teacher_model(inputs, targets=targets)
+                s_pred = self.model(inputs, targets=targets)    
+  
+            del backup_dataloader, inputs, targets
+   
+            logger.info(RED + f'student classes:{s_pred["pred_logits"].size(-1)} | teacher classes:{t_pred["pred_logits"].size(-1)}' + RESET)
+            if s_pred['pred_logits'].size(-1) != t_pred['pred_logits'].size(-1):   
+                raise Exception('The number of classifications of the teacher model and the student model does not match. Please check the weights.')
+  
+            if s_pred['pred_logits'].size(-2) != t_pred['pred_logits'].size(-2):    
+                raise Exception('The number of Queries of the teacher model and the student model does not match. Please check the model.')
+
+            if args.logical_loss_type == 'single':    
+                logical_distill_criterion = DETRLogicLoss(self.device)
+            elif args.logical_loss_type == 'mutil':
+                pre_outputs_distill_ratio = -1 # 初始化
+                aux_outputs_distill_ratio = 0.5
+                pred_outputs_distill_ratio = 1.0    
+                if 'pre_outputs' in s_pred and 'pre_outputs' in t_pred:
+                    pre_outputs_distill_ratio = 0.2 # 如果输出中有pre_outputs的key，就设定为0.2
+                
+                t_aux_len, s_aux_len = len(t_pred['aux_outputs']), len(s_pred['aux_outputs'])
+                logger.info(RED + f'student aux head len:{s_aux_len} | teacher aux head len:{t_aux_len}' + RESET)
+                if t_aux_len != s_aux_len:
+                    raise Exception('The Aux layer numbers of the teacher model and the student model do not match.')   
+                
+                logical_distill_criterion = DETRMutilDecoderLogicLoss(pre_outputs_distill_ratio, 
+                                                                      aux_outputs_distill_ratio,
+                                                                      s_aux_len, 
+                                                                      pred_outputs_distill_ratio, 
+                                                                      self.device) 
+            else:
+                raise Exception(f'logical_loss_type param illegal. {args.logical_loss_type} not in [single, mutil]') 
+            
+            logger.info(RED + '------------------- logical distill check finish!!!!! -------------------' + RESET)
+
+        self._ensure_best_stat()
+        # evaluate again before resume training  
+        if self.last_epoch > 0:
+            module = self.ema.module if self.ema else self.model
+            test_stats, coco_evaluator = evaluate(     
+                module, 
+                self.criterion,
+                self.postprocessor,     
+                self.val_dataloader,
+                self.evaluator,
+                self.device,   
+                yolo_metrice=self.cfg.yolo_metrice
+            )
+            self._bootstrap_best_stat_from_eval(test_stats, epoch=self.last_epoch)  
+            self._sync_metric_lr_reducer_with_best_stat()  
+        
+        if torch.cuda.is_available():     
+            torch.cuda.empty_cache()     
+            gc.collect()     
+        
+        distill_flag = True     
+        start_time = time.time()
+        start_epoch = self.last_epoch + 1   
+        for epoch in range(start_epoch, args.epoches):     
+
+            self.train_dataloader.set_epoch(epoch)    
+            self.criterion.set_epoch(epoch)    
+            # self.train_dataloader.dataset.set_epoch(epoch)
+            if dist_utils.is_dist_available_and_initialized():
+                self.train_dataloader.sampler.set_epoch(epoch)
+
+            epoch_steps = len(self.train_dataloader)
+            epoch_start_step = int(getattr(self, 'global_train_step', 0))
+
+            if epoch == self.train_dataloader.collate_fn.stop_epoch:   
+                with ModelSaverFunc(self):
+                    self._load_best_stg1_if_available() 
+                self.ema.decay = self.train_dataloader.collate_fn.ema_restart_decay
+                logger.info(f'Refresh EMA at epoch {epoch} with decay {self.ema.decay}')     
+ 
+            if distill_epoch == epoch and self.cfg.kd_loss_epoch < 1.0:
+                logger.info(RED + f'Epoch:[{epoch}] Close Distillation Learning.' + RESET)
+                distill_flag = False 
+   
+            if args.kd_loss_type in ['feature', 'all'] and distill_flag:    
+                s_featureExt.register_hooks(self.model, s_kd_layers)     
+                t_featureExt.register_hooks(self.teacher_model, t_kd_layers)     
+
+            # 蒸馏一个 epoch
+            train_stats = distill_one_epoch(
+                self.self_lr_scheduler,
+                self.lr_scheduler,    
+                self.model,
+                self.teacher_model,   
+                s_featureExt,
+                t_featureExt, 
+                self.criterion, 
+                feature_distill_criterion if distill_flag else None,
+                logical_distill_criterion if distill_flag else None,
+                self.train_dataloader, 
+                self.optimizer,     
+                self.device, 
+                epoch, 
+                max_norm=args.clip_max_norm, 
+                print_freq=args.print_freq, 
+                ema=self.ema,     
+                scaler=self.scaler, 
+                lr_warmup_scheduler=self.lr_warmup_scheduler,
+                writer=self.writer,   
+                plot_train_batch_freq=args.plot_train_batch_freq,   
+                output_dir=self.output_dir,     
+                epoches=args.epoches, # 总的训练次数
+                verbose_type=args.verbose_type,
+                feature_loss_ratio=args.feature_loss_ratio, # 特征蒸馏的损失系数 
+                logical_loss_ratio=args.logical_loss_ratio, # 逻辑蒸馏的损失系数
+                distill_loss_decay=args.kd_loss_decay, # 蒸馏损失的调度方法
+                global_step_start=epoch_start_step,
+            )   
+            self.global_train_step = epoch_start_step + epoch_steps
+
+            if torch.cuda.is_available():     
+                torch.cuda.empty_cache()
+                gc.collect()     
+
+            if not self.self_lr_scheduler:  # update by epoch 
+                if self.lr_warmup_scheduler is None or self.lr_warmup_scheduler.finished():   
+                    self.lr_scheduler.step() 
+
+            self.last_epoch += 1
+ 
+            # 训练一个epoch后计算模型指标   
+            module = self.ema.module if self.ema else self.model
+            test_stats, coco_evaluator = evaluate(
+                module,   
+                self.criterion,  
+                self.postprocessor,
+                self.val_dataloader,
+                self.evaluator,  
+                self.device,    
+                yolo_metrice=self.cfg.yolo_metrice
+            )
+
+            if torch.cuda.is_available():    
+                torch.cuda.empty_cache() 
+                gc.collect()     
+
+            if args.kd_loss_type in ['feature', 'all'] and distill_flag:
+                s_featureExt.remove_hooks()   
+                t_featureExt.remove_hooks()
+
+            self._apply_metric_lr_reducer(test_stats, epoch)
+            self.best_stat = self.save_best_model(test_stats, self.best_stat, epoch)
+     
+            checkpoint_paths = self._build_checkpoint_paths(epoch, args.checkpoint_freq)   
+            if checkpoint_paths:
+                with ModelSaverFunc(self): 
+                    for checkpoint_path in checkpoint_paths:
+                        dist_utils.save_on_master(self.state_dict(), checkpoint_path) 
+
+            log_stats = { 
+                **{f'train_{k}': v for k, v in train_stats.items()},  
+                **{f'test_{k}': v for k, v in test_stats.items()},
+                'epoch': epoch,   
+                'n_parameters': n_parameters  
+            } 
+  
+            if self.output_dir and dist_utils.is_main_process():     
+                with (self.output_dir / "log.txt").open("a") as f:    
+                    f.write(json.dumps(log_stats) + "\n")
+
+                # for evaluation logs     
+                # if coco_evaluator is not None:
+                #     (self.output_dir / 'eval').mkdir(exist_ok=True)  
+                #     if "bbox" in coco_evaluator.coco_eval: 
+                #         filenames = ['latest.pth']   
+                #         if epoch % 50 == 0:  
+                #             filenames.append(f'{epoch:03}.pth')
+                #         for name in filenames:   
+                #             torch.save(coco_evaluator.coco_eval["bbox"].eval,
+                #                     self.output_dir / "eval" / name)     
+    
+            baseline_decision = self._check_baseline_log_monitor(log_stats, epoch)   
+            if baseline_decision is not None and baseline_decision.should_stop:   
+                break 
+
+        total_time = time.time() - start_time
+        total_time_str = str(datetime.timedelta(seconds=int(total_time)))
+        logger.info('Training time {}'.format(total_time_str))
     
     def save_best_model(self, test_stats, best_stat, epoch):     
         if test_stats:

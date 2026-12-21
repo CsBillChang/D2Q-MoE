@@ -11,7 +11,7 @@ import atexit
 from ..data.dataset.coco_dataset import mscoco_category2label   
 from ..misc import dist_utils
 from ..core import BaseConfig 
-from ..misc.runtime_utils import increment_path     
+from ..extre_module.utils import increment_path     
 from ..logger_module import get_logger 
 
 RED, GREEN, BLUE, YELLOW, ORANGE, RESET = "\033[91m", "\033[92m", "\033[94m", "\033[93m", "\033[38;5;208m", "\033[0m"
@@ -305,11 +305,12 @@ class ModelSaverFunc:
     def __init__(self, trainer):     
         self.trainer = trainer  
  
-    def __enter__(self):
-        return self.trainer
+    def __enter__(self):    
+        self.trainer.criterion.reset_model()    
     
     def __exit__(self, *args):
-        return False
+        self.trainer.criterion.set_model(self.trainer.model) 
+        return False    
      
 # obj365_classes = [    
 #         'Person', 'Sneakers', 'Chair', 'Other Shoes', 'Hat', 'Car', 'Lamp', 'Glasses',

@@ -32,6 +32,7 @@ __all__ = [
     'DataLoader',
     'BaseCollateFunction',
     'BatchImageCollateFunction',     
+    'BatchMultimodalCollateFunction',
     'batch_image_collate_fn'  
 ] 
    
@@ -416,8 +417,6 @@ class BatchImageCollateFunction(BaseCollateFunction):
         return images, targets
     
 
-
-
 @register()
 class BatchMultimodalCollateFunction(BatchImageCollateFunction):
     def apply_mixup_multimodal(self, samples, targets):    
@@ -622,6 +621,3 @@ class BatchMultimodalCollateFunction(BatchImageCollateFunction):
                     tg['masks'] = F.interpolate(tg['masks'].unsqueeze(1), size=sz, mode='nearest').squeeze(1)   
    
         return samples, targets
-
-
-__all__.append("BatchMultimodalCollateFunction")

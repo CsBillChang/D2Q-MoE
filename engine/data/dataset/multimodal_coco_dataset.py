@@ -64,6 +64,7 @@ class MultimodalCocoDetection(CocoDetection):
         "cache_imgsz",
         "ram_cache",
         "num_classes",
+        "text_cache_file",
         "multimodal_cache_share_memory",
     ]
 
@@ -78,6 +79,7 @@ class MultimodalCocoDetection(CocoDetection):
         cache_imgsz=None,
         ram_cache=False,
         num_classes=None,
+        text_cache_file: Optional[str] = None,
         npy_size_mismatch="error",
         npy_dtype="float32",
         multimodal_cache_share_memory=True,
@@ -102,6 +104,7 @@ class MultimodalCocoDetection(CocoDetection):
             cache_imgsz=cache_imgsz,
             ram_cache=ram_cache,
             num_classes=num_classes,
+            text_cache_file=text_cache_file,
             defer_ram_cache=True,
         )
 

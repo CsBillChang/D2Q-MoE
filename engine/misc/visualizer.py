@@ -10,7 +10,7 @@ import torch.utils.data
 import torchvision 
 from typing import Any, BinaryIO, List, Optional, Tuple, Union
 from PIL import Image, ImageColor, ImageDraw, ImageFont  
-from ..misc.runtime_utils import plt_settings, TryExcept  
+from ..extre_module.utils import plt_settings, TryExcept  
 torchvision.disable_beta_transforms_warning()    
 
 __all__ = ['plot_sample']  

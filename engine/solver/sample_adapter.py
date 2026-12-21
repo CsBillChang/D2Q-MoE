@@ -25,7 +25,7 @@ def move_samples_to_device(samples: Any, device: torch.device, non_blocking: boo
     
 
 def select_model_input(samples: Any, key: str = "rgb") -> torch.Tensor:   
-    """Select model forward input from samples. Tensor-only models use the RGB branch of a paired dictionary.""" 
+    """Select model forward input from samples. A-plan defaults to RGB branch for multimodal dict.""" 
     if torch.is_tensor(samples):
         return samples
     
@@ -45,10 +45,20 @@ def _unwrap_model(model: Any):
    
 
 def is_multimodal_model(model: Any) -> bool:
-    """Use the public model's explicit paired-input capability flag."""
+    """Detect models that expect multimodal dict input (e.g. DEIM_MG with Get*ModalityTensor)."""     
     if model is None:
         return False
-    return bool(getattr(_unwrap_model(model), "expects_multimodal_input", False))
+     
+    core_model = _unwrap_model(model)
+    backbone = getattr(core_model, "backbone", None)   
+    if backbone is None or not hasattr(backbone, "children"): 
+        return False   
+ 
+    for module in list(backbone.children())[:4]: 
+        if module.__class__.__name__ in {"GetRGBModalityTensor", "GetNPYModalityTensor"}:  
+            return True
+    return False
+
  
 def select_model_input_for_model(samples: Any, model: Any = None, key: str = "rgb"):   
     """Select model input by sample type and model expectation."""
@@ -100,4 +110,4 @@ def select_plot_samples_for_logging(samples: Any, keys=("rgb", "npy")):
 
         raise KeyError(f"No tensor-like plot sample found. Available keys: {list(samples.keys())}")    
 
-    raise TypeError(f"Unsupported sample type for plot selection: {type(samples)}")
+    raise TypeError(f"Unsupported sample type for plot selection: {type(samples)}")   
